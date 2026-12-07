@@ -1,18 +1,20 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
-  MAX_FILE_SIZE_BYTES,
-  MAX_ITEMS_PER_ROOM,
   type ClientSocketMessage,
   type Peer,
   type ServerSocketMessage,
   type SharedItem,
 } from './src/shared/protocol';
 import {
+  buildContentDisposition,
+  deduplicatePeers,
   generateCozyName,
   getVisibleItemsForPeer,
   isItemVisibleToPeer,
@@ -26,11 +28,26 @@ import {
 } from './src/shared/roomLogic';
 
 interface StoredFile {
-  buffer: Buffer;
+  filePath: string;
+  fileSize: number;
   mimeType: string;
   fileName: string;
   senderId: string;
   targetPeerId: string | null;
+}
+
+interface PendingUpload {
+  uploadId: string;
+  roomId: string;
+  filePath: string;
+  fileName: string;
+  mimeType: string;
+  kind: 'image' | 'file';
+  senderId: string;
+  senderName: string;
+  targetPeerId: string | null;
+  targetPeerName: string | null;
+  bytesWritten: number;
 }
 
 interface RoomState {
@@ -40,7 +57,95 @@ interface RoomState {
   files: Map<string, StoredFile>;
 }
 
+const UPLOAD_BASE_DIR = path.resolve(
+  process.env.PASSNOTE_DATA_DIR || path.join(os.tmpdir(), 'passnote-uploads')
+);
+const STATE_FILE_PATH = path.resolve(UPLOAD_BASE_DIR, 'rooms-state.json');
+fs.mkdirSync(UPLOAD_BASE_DIR, { recursive: true });
+
 const rooms = new Map<string, RoomState>();
+const pendingUploads = new Map<string, PendingUpload>();
+const socketLastSeen = new Map<WebSocket, number>();
+
+interface PersistedRoomSnapshot {
+  roomId: string;
+  items: SharedItem[];
+  files: [string, StoredFile][];
+}
+
+function loadPersistedRooms() {
+  try {
+    if (!fs.existsSync(STATE_FILE_PATH)) return;
+    const raw = fs.readFileSync(STATE_FILE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as PersistedRoomSnapshot[];
+    if (!Array.isArray(parsed)) return;
+    for (const snap of parsed) {
+      if (!snap || typeof snap.roomId !== 'string') continue;
+      const roomId = sanitizeRoomId(snap.roomId);
+      const filesMap = new Map<string, StoredFile>();
+      if (Array.isArray(snap.files)) {
+        for (const [fileId, meta] of snap.files) {
+          if (!meta || typeof meta.filePath !== 'string') continue;
+          const resolved = path.resolve(meta.filePath);
+          if (resolved.startsWith(UPLOAD_BASE_DIR + path.sep) && fs.existsSync(resolved)) {
+            filesMap.set(fileId, meta);
+          }
+        }
+      }
+      const validItems = Array.isArray(snap.items)
+        ? snap.items.filter((item) => item.kind === 'text' || filesMap.has(item.id))
+        : [];
+      rooms.set(roomId, {
+        roomId,
+        connections: new Map(),
+        items: validItems,
+        files: filesMap,
+      });
+    }
+  } catch {
+    // Start fresh if snapshot cannot be read
+  }
+}
+
+function persistRooms() {
+  try {
+    const snapshots: PersistedRoomSnapshot[] = [];
+    for (const room of rooms.values()) {
+      if (room.items.length === 0 && room.files.size === 0) continue;
+      snapshots.push({
+        roomId: room.roomId,
+        items: room.items,
+        files: Array.from(room.files.entries()),
+      });
+    }
+    const tmpPath = `${STATE_FILE_PATH}.${crypto.randomUUID()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(snapshots), 'utf8');
+    fs.renameSync(tmpPath, STATE_FILE_PATH);
+  } catch {
+    // Non-fatal persistence error
+  }
+}
+
+loadPersistedRooms();
+
+function resolveSafeUploadPath(fileId: string): string {
+  const safeId = fileId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const resolved = path.resolve(UPLOAD_BASE_DIR, `${safeId}.bin`);
+  if (!resolved.startsWith(UPLOAD_BASE_DIR + path.sep)) {
+    throw new Error('Invalid upload storage path');
+  }
+  return resolved;
+}
+
+async function safeUnlink(filePath: string) {
+  try {
+    const resolved = path.resolve(filePath);
+    if (!resolved.startsWith(UPLOAD_BASE_DIR + path.sep)) return;
+    await fs.promises.unlink(resolved);
+  } catch {
+    // Already removed
+  }
+}
 
 function getOrCreateRoom(rawRoomId: string): RoomState {
   const roomId = sanitizeRoomId(rawRoomId);
@@ -58,11 +163,7 @@ function getOrCreateRoom(rawRoomId: string): RoomState {
 }
 
 function getUniquePeers(room: RoomState): Peer[] {
-  const byId = new Map<string, Peer>();
-  for (const peer of room.connections.values()) {
-    byId.set(peer.id, peer);
-  }
-  return Array.from(byId.values());
+  return deduplicatePeers(Array.from(room.connections.values()));
 }
 
 function sendJson(ws: WebSocket, msg: ServerSocketMessage) {
@@ -89,15 +190,6 @@ function broadcastItemCreated(room: RoomState, item: SharedItem) {
 function broadcastItemDeleted(room: RoomState, itemId: string) {
   for (const ws of room.connections.keys()) {
     sendJson(ws, { type: 'item:deleted', itemId });
-  }
-}
-
-function pruneStaleFiles(room: RoomState) {
-  const validIds = new Set(room.items.map((item) => item.id));
-  for (const fileId of room.files.keys()) {
-    if (!validIds.has(fileId)) {
-      room.files.delete(fileId);
-    }
   }
 }
 
@@ -174,31 +266,180 @@ async function startServer() {
     };
 
     room.items = upsertItem(room.items, item);
-    pruneStaleFiles(room);
+    persistRooms();
     broadcastItemCreated(room, item);
     res.status(201).json({ item });
   });
 
-  app.post(
-    '/api/rooms/:roomId/files',
-    express.raw({ type: '*/*', limit: MAX_FILE_SIZE_BYTES + 1024 }),
-    (req, res) => {
-      const room = getOrCreateRoom(req.params.roomId);
-      const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+  // Chunked upload Step 1: Initialize unlimited-size file upload session
+  app.post('/api/rooms/:roomId/files/init', express.json({ limit: '64kb' }), (req, res) => {
+    const room = getOrCreateRoom(req.params.roomId);
+    const body = req.body as {
+      fileName?: unknown;
+      fileSize?: unknown;
+      mimeType?: unknown;
+      senderId?: unknown;
+      senderName?: unknown;
+      targetPeerId?: unknown;
+    } | null;
 
-      const rawFileName = safeDecodeHeader(req.headers['x-file-name']) || 'shared-file';
-      const rawMime = safeDecodeHeader(req.headers['x-file-type']) || 'application/octet-stream';
-      const senderId = (safeDecodeHeader(req.headers['x-sender-id']) || 'anonymous').slice(0, 64);
-      const senderNameHeader = safeDecodeHeader(req.headers['x-sender-name']);
-      const targetPeerIdHeader = safeDecodeHeader(req.headers['x-target-peer-id']);
+    if (!body || typeof body.fileName !== 'string' || typeof body.fileSize !== 'number') {
+      res.status(400).json({ error: 'Invalid upload metadata.' });
+      return;
+    }
+
+    const validated = validateUploadMeta({
+      fileName: body.fileName,
+      fileSize: body.fileSize,
+      mimeType: typeof body.mimeType === 'string' ? body.mimeType : 'application/octet-stream',
+    });
+
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const senderId = typeof body.senderId === 'string' ? body.senderId.slice(0, 64) : 'anonymous';
+    const targetPeerId = typeof body.targetPeerId === 'string' && body.targetPeerId ? body.targetPeerId : null;
+    const peers = getUniquePeers(room);
+    const sender = peers.find((p) => p.id === senderId);
+    const target = targetPeerId ? peers.find((p) => p.id === targetPeerId) ?? null : null;
+
+    const uploadId = crypto.randomUUID();
+    const filePath = resolveSafeUploadPath(uploadId);
+
+    pendingUploads.set(uploadId, {
+      uploadId,
+      roomId: room.roomId,
+      filePath,
+      fileName: validated.fileName,
+      mimeType: validated.mimeType,
+      kind: validated.kind === 'image' ? 'image' : 'file',
+      senderId: sender?.id || senderId,
+      senderName:
+        sender?.name ||
+        sanitizePeerName(typeof body.senderName === 'string' ? body.senderName : '') ||
+        'Guest',
+      targetPeerId: target ? target.id : null,
+      targetPeerName: target ? target.name : null,
+      bytesWritten: 0,
+    });
+
+    res.status(201).json({ uploadId });
+  });
+
+  // Chunked upload Step 2: Stream each chunk directly to disk (zero RAM bloat)
+  app.put('/api/rooms/:roomId/files/chunk/:uploadId/:chunkIndex', async (req, res) => {
+    const roomId = sanitizeRoomId(req.params.roomId);
+    const upload = pendingUploads.get(req.params.uploadId);
+    if (!upload || upload.roomId !== roomId) {
+      res.status(404).json({ error: 'Upload session not found.' });
+      return;
+    }
+
+    try {
+      const writeStream = fs.createWriteStream(upload.filePath, { flags: 'a' });
+      let chunkBytes = 0;
+      req.on('data', (chunk: Buffer) => {
+        chunkBytes += chunk.byteLength;
+      });
+      await pipeline(req, writeStream);
+      upload.bytesWritten += chunkBytes;
+      res.json({ ok: true, bytesWritten: upload.bytesWritten });
+    } catch {
+      res.status(500).json({ error: 'Failed while writing file chunk.' });
+    }
+  });
+
+  // Chunked upload Step 3: Finalize file and publish to room in real time
+  app.post('/api/rooms/:roomId/files/complete/:uploadId', async (req, res) => {
+    const room = getOrCreateRoom(req.params.roomId);
+    const upload = pendingUploads.get(req.params.uploadId);
+    if (!upload || upload.roomId !== room.roomId) {
+      res.status(404).json({ error: 'Upload session not found.' });
+      return;
+    }
+    pendingUploads.delete(upload.uploadId);
+
+    try {
+      const stat = await fs.promises.stat(upload.filePath);
+      if (stat.size <= 0) {
+        await safeUnlink(upload.filePath);
+        res.status(400).json({ error: 'Cannot upload an empty file.' });
+        return;
+      }
+
+      const itemId = upload.uploadId;
+      room.files.set(itemId, {
+        filePath: upload.filePath,
+        fileSize: stat.size,
+        mimeType: upload.mimeType,
+        fileName: upload.fileName,
+        senderId: upload.senderId,
+        targetPeerId: upload.targetPeerId,
+      });
+
+      const item: SharedItem = {
+        id: itemId,
+        roomId: room.roomId,
+        kind: upload.kind,
+        senderId: upload.senderId,
+        senderName: upload.senderName,
+        targetPeerId: upload.targetPeerId,
+        targetPeerName: upload.targetPeerName,
+        createdAt: Date.now(),
+        fileName: upload.fileName,
+        mimeType: upload.mimeType,
+        fileSize: stat.size,
+        fileUrl: `/api/rooms/${encodeURIComponent(room.roomId)}/files/${encodeURIComponent(itemId)}`,
+      };
+
+      room.items = upsertItem(room.items, item);
+      persistRooms();
+      broadcastItemCreated(room, item);
+      res.status(201).json({ item });
+    } catch {
+      await safeUnlink(upload.filePath);
+      res.status(500).json({ error: 'Could not finalize uploaded file.' });
+    }
+  });
+
+  // Abort a cancelled chunked upload cleanly
+  app.delete('/api/rooms/:roomId/files/abort/:uploadId', async (req, res) => {
+    const roomId = sanitizeRoomId(req.params.roomId);
+    const upload = pendingUploads.get(req.params.uploadId);
+    if (upload && upload.roomId === roomId) {
+      pendingUploads.delete(upload.uploadId);
+      await safeUnlink(upload.filePath);
+    }
+    res.json({ ok: true });
+  });
+
+  // Direct single-request streaming file upload (no size cap)
+  app.post('/api/rooms/:roomId/files', async (req, res) => {
+    const room = getOrCreateRoom(req.params.roomId);
+    const rawFileName = safeDecodeHeader(req.headers['x-file-name']) || 'shared-file';
+    const rawMime = safeDecodeHeader(req.headers['x-file-type']) || 'application/octet-stream';
+    const senderId = (safeDecodeHeader(req.headers['x-sender-id']) || 'anonymous').slice(0, 64);
+    const senderNameHeader = safeDecodeHeader(req.headers['x-sender-name']);
+    const targetPeerIdHeader = safeDecodeHeader(req.headers['x-target-peer-id']);
+
+    const itemId = crypto.randomUUID();
+    const filePath = resolveSafeUploadPath(itemId);
+
+    try {
+      const writeStream = fs.createWriteStream(filePath);
+      await pipeline(req, writeStream);
+      const stat = await fs.promises.stat(filePath);
 
       const validated = validateUploadMeta({
         fileName: rawFileName,
-        fileSize: buffer.byteLength,
+        fileSize: stat.size,
         mimeType: rawMime,
       });
 
       if (!validated.ok) {
+        await safeUnlink(filePath);
         res.status(400).json({ error: validated.error });
         return;
       }
@@ -206,10 +447,10 @@ async function startServer() {
       const peers = getUniquePeers(room);
       const sender = peers.find((p) => p.id === senderId);
       const target = targetPeerIdHeader ? peers.find((p) => p.id === targetPeerIdHeader) ?? null : null;
-      const itemId = crypto.randomUUID();
 
       room.files.set(itemId, {
-        buffer,
+        filePath,
+        fileSize: stat.size,
         mimeType: validated.mimeType,
         fileName: validated.fileName,
         senderId: sender?.id || senderId,
@@ -227,21 +468,24 @@ async function startServer() {
         createdAt: Date.now(),
         fileName: validated.fileName,
         mimeType: validated.mimeType,
-        fileSize: buffer.byteLength,
+        fileSize: stat.size,
         fileUrl: `/api/rooms/${encodeURIComponent(room.roomId)}/files/${encodeURIComponent(itemId)}`,
       };
 
       room.items = upsertItem(room.items, item);
-      if (room.items.length > MAX_ITEMS_PER_ROOM) {
-        room.items = room.items.slice(0, MAX_ITEMS_PER_ROOM);
-      }
-      pruneStaleFiles(room);
+      persistRooms();
       broadcastItemCreated(room, item);
       res.status(201).json({ item });
+    } catch {
+      await safeUnlink(filePath);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Upload interrupted.' });
+      }
     }
-  );
+  });
 
-  app.get('/api/rooms/:roomId/files/:fileId', (req, res) => {
+  // Stream exact original bytes on preview or download
+  app.get('/api/rooms/:roomId/files/:fileId', async (req, res) => {
     const room = getOrCreateRoom(req.params.roomId);
     const fileId = req.params.fileId;
     const peerId = typeof req.query.peerId === 'string' ? req.query.peerId : '';
@@ -257,37 +501,50 @@ async function startServer() {
       return;
     }
 
-    const forceDownload = req.query.download === '1';
-    const inline = !forceDownload && isSafeInlineImageMime(stored.mimeType);
-    const safeDispositionName = stored.fileName.replace(/["\r\n]/g, '');
+    const resolvedPath = path.resolve(stored.filePath);
+    if (!resolvedPath.startsWith(UPLOAD_BASE_DIR + path.sep)) {
+      res.status(403).send('Forbidden');
+      return;
+    }
 
-    res.setHeader('Content-Type', inline ? stored.mimeType : 'application/octet-stream');
-    res.setHeader(
-      'Content-Disposition',
-      `${inline ? 'inline' : 'attachment'}; filename="${safeDispositionName}"`
-    );
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'private, max-age=3600');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-    res.send(stored.buffer);
+    try {
+      const stat = await fs.promises.stat(resolvedPath);
+      const forceDownload = req.query.download === '1';
+      const inline = !forceDownload && isSafeInlineImageMime(stored.mimeType);
+
+      res.setHeader('Content-Type', inline ? stored.mimeType : 'application/octet-stream');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Content-Disposition', buildContentDisposition(inline, stored.fileName));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+
+      const stream = fs.createReadStream(resolvedPath);
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(404).send('File not found');
+        } else {
+          res.end();
+        }
+      });
+      stream.pipe(res);
+    } catch {
+      res.status(404).send('File not found');
+    }
   });
 
   app.delete('/api/rooms/:roomId/items/:itemId', (req, res) => {
     const room = getOrCreateRoom(req.params.roomId);
     const itemId = req.params.itemId;
     room.items = removeItem(room.items, itemId);
-    room.files.delete(itemId);
+    const stored = room.files.get(itemId);
+    if (stored) {
+      room.files.delete(itemId);
+      void safeUnlink(stored.filePath);
+    }
+    persistRooms();
     broadcastItemDeleted(room, itemId);
     res.json({ deleted: itemId });
-  });
-
-  // Express payload-too-large handler
-  app.use((err: { type?: string; status?: number }, _req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (err && (err.type === 'entity.too.large' || err.status === 413)) {
-      res.status(413).json({ error: 'File exceeds the 25 MB limit.' });
-      return;
-    }
-    next(err);
   });
 
   if (!isProd) {
@@ -333,6 +590,31 @@ async function startServer() {
     });
   });
 
+  // Sweep silently disconnected sockets (e.g. mobile devices sleeping without close frame)
+  const heartbeatSweep = setInterval(() => {
+    const now = Date.now();
+    for (const room of rooms.values()) {
+      let removedAny = false;
+      for (const ws of room.connections.keys()) {
+        const last = socketLastSeen.get(ws) ?? now;
+        if (now - last > 60_000) {
+          room.connections.delete(ws);
+          socketLastSeen.delete(ws);
+          removedAny = true;
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (removedAny) {
+        broadcastPeers(room);
+      }
+    }
+  }, 30_000);
+  heartbeatSweep.unref();
+
   wss.on('connection', (ws: WebSocket, parsedUrl: URL) => {
     const roomId = sanitizeRoomId(parsedUrl.searchParams.get('room'));
     const peerId = (parsedUrl.searchParams.get('peerId') || crypto.randomUUID()).slice(0, 64);
@@ -340,19 +622,9 @@ async function startServer() {
     const deviceHint = sanitizePeerName(parsedUrl.searchParams.get('device')) || 'Browser';
 
     const room = getOrCreateRoom(roomId);
+    socketLastSeen.set(ws, Date.now());
 
-    // Replace any stale socket for the same peerId cleanly
-    for (const [existingWs, existingPeer] of room.connections.entries()) {
-      if (existingPeer.id === peerId && existingWs !== ws) {
-        room.connections.delete(existingWs);
-        try {
-          existingWs.close(1000, 'Reconnected');
-        } catch {
-          // ignore
-        }
-      }
-    }
-
+    // Keep existing peer metadata consistent if the same unique device opens another tab or refreshes
     const peer: Peer = {
       id: peerId,
       name: requestedName,
@@ -373,6 +645,7 @@ async function startServer() {
     broadcastPeers(room);
 
     ws.on('message', (rawData) => {
+      socketLastSeen.set(ws, Date.now());
       let parsed: ClientSocketMessage;
       try {
         parsed = JSON.parse(rawData.toString()) as ClientSocketMessage;
@@ -388,8 +661,12 @@ async function startServer() {
       if (parsed.type === 'peer:rename') {
         const cleanName = sanitizePeerName(parsed.name);
         if (!cleanName) return;
-        peer.name = cleanName;
-        room.connections.set(ws, peer);
+        for (const [sock, p] of room.connections.entries()) {
+          if (p.id === peer.id) {
+            p.name = cleanName;
+            room.connections.set(sock, p);
+          }
+        }
         broadcastPeers(room);
         return;
       }
@@ -414,28 +691,32 @@ async function startServer() {
           text: validated.text,
         };
         room.items = upsertItem(room.items, item);
-        pruneStaleFiles(room);
+        persistRooms();
         broadcastItemCreated(room, item);
         return;
       }
 
       if (parsed.type === 'item:delete') {
         room.items = removeItem(room.items, parsed.itemId);
-        room.files.delete(parsed.itemId);
+        const stored = room.files.get(parsed.itemId);
+        if (stored) {
+          room.files.delete(parsed.itemId);
+          void safeUnlink(stored.filePath);
+        }
+        persistRooms();
         broadcastItemDeleted(room, parsed.itemId);
       }
     });
 
     ws.on('close', () => {
       room.connections.delete(ws);
+      socketLastSeen.delete(ws);
       broadcastPeers(room);
-      if (room.connections.size === 0 && room.items.length === 0) {
-        rooms.delete(room.roomId);
-      }
     });
 
     ws.on('error', () => {
       room.connections.delete(ws);
+      socketLastSeen.delete(ws);
       broadcastPeers(room);
     });
   });

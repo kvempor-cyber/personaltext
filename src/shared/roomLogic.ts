@@ -1,6 +1,4 @@
 import {
-  MAX_FILE_SIZE_BYTES,
-  MAX_ITEMS_PER_ROOM,
   MAX_TEXT_LENGTH,
   SAFE_INLINE_IMAGE_MIMES,
   type ItemKind,
@@ -83,6 +81,15 @@ export function sanitizeFileName(raw: string | null | undefined): string {
   return cleaned || 'shared-file';
 }
 
+export function buildContentDisposition(inline: boolean, fileName: string): string {
+  const clean = sanitizeFileName(fileName);
+  const asciiFallback = clean.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '') || 'shared-file';
+  const encoded = encodeURIComponent(clean).replace(/['()*]/g, (c) =>
+    `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `${inline ? 'inline' : 'attachment'}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+}
+
 export function isSafeInlineImageMime(mimeType: string | null | undefined): boolean {
   if (!mimeType) return false;
   return SAFE_INLINE_IMAGE_MIMES.has(mimeType.toLowerCase().split(';')[0].trim());
@@ -114,12 +121,6 @@ export function validateUploadMeta(meta: {
   if (!Number.isFinite(meta.fileSize) || meta.fileSize <= 0) {
     return { ok: false, error: 'Cannot upload an empty file.' };
   }
-  if (meta.fileSize > MAX_FILE_SIZE_BYTES) {
-    return {
-      ok: false,
-      error: `File exceeds the ${formatBytes(MAX_FILE_SIZE_BYTES)} limit.`,
-    };
-  }
   const fileName = sanitizeFileName(meta.fileName);
   const rawMime = (meta.mimeType || 'application/octet-stream').toLowerCase().split(';')[0].trim();
   const safeMime = isSafeInlineImageMime(rawMime) ? rawMime : 'application/octet-stream';
@@ -147,11 +148,15 @@ export function upsertItem(items: SharedItem[], incoming: SharedItem): SharedIte
     next[existingIndex] = incoming;
     return next;
   }
-  const next = [incoming, ...items];
-  if (next.length > MAX_ITEMS_PER_ROOM) {
-    return next.slice(0, MAX_ITEMS_PER_ROOM);
+  return [incoming, ...items];
+}
+
+export function deduplicatePeers(peers: Peer[]): Peer[] {
+  const byId = new Map<string, Peer>();
+  for (const peer of peers) {
+    byId.set(peer.id, peer);
   }
-  return next;
+  return Array.from(byId.values());
 }
 
 export function removeItem(items: SharedItem[], itemId: string): SharedItem[] {

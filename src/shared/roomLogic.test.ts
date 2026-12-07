@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildContentDisposition,
+  deduplicatePeers,
   formatBytes,
   getVisibleItemsForPeer,
   isSafeInlineImageMime,
@@ -13,7 +15,7 @@ import {
   validateTextPayload,
   validateUploadMeta,
 } from './roomLogic';
-import { MAX_FILE_SIZE_BYTES, type Peer, type SharedItem } from './protocol';
+import type { Peer, SharedItem } from './protocol';
 
 test('sanitizeRoomId normalizes slugs and handles empty values', () => {
   assert.equal(sanitizeRoomId(''), 'lobby');
@@ -104,7 +106,7 @@ test('getVisibleItemsForPeer enforces direct-peer privacy while keeping room-wid
   );
 });
 
-test('validateUploadMeta blocks SVG inline rendering, rejects oversized files, and strips path traversal', () => {
+test('validateUploadMeta allows large files with no artificial cap, rejects empty files, and blocks SVG inline rendering', () => {
   assert.equal(isSafeInlineImageMime('image/png'), true);
   assert.equal(isSafeInlineImageMime('image/svg+xml'), false);
 
@@ -120,12 +122,24 @@ test('validateUploadMeta blocks SVG inline rendering, rejects oversized files, a
     assert.equal(svgResult.fileName, 'evil.svg');
   }
 
-  const tooBig = validateUploadMeta({
-    fileName: 'movie.mp4',
-    fileSize: MAX_FILE_SIZE_BYTES + 1,
+  const largeFile = validateUploadMeta({
+    fileName: 'raw-footage.mp4',
+    fileSize: 750 * 1024 * 1024, // 750 MB
     mimeType: 'video/mp4',
   });
-  assert.equal(tooBig.ok, false);
+  assert.equal(largeFile.ok, true);
+
+  const emptyFile = validateUploadMeta({
+    fileName: 'empty.txt',
+    fileSize: 0,
+    mimeType: 'text/plain',
+  });
+  assert.equal(emptyFile.ok, false);
+});
+
+test('buildContentDisposition safely encodes spaces and Unicode filenames', () => {
+  const header = buildContentDisposition(false, 'Holiday Photo 2026 (1).jpg');
+  assert.match(header, /^attachment; filename="Holiday Photo 2026 \(1\)\.jpg"; filename\*=UTF-8''/);
 });
 
 test('sanitizeFileName removes control characters and directory segments', () => {
@@ -159,4 +173,37 @@ test('formatBytes and sortPeersWithSelfFirst produce expected outputs', () => {
     sortPeersWithSelfFirst(peers, 'self').map((p) => p.id),
     ['self', 'p1', 'p2']
   );
+});
+
+test('deduplicatePeers keeps only one user entry per unique device id', () => {
+  const connections: Peer[] = [
+    { id: 'laptop-1', name: 'Cedar Fox', joinedAt: 100, deviceHint: 'Mac' },
+    { id: 'laptop-1', name: 'Cedar Fox', joinedAt: 200, deviceHint: 'Mac' },
+    { id: 'phone-1', name: 'Sage Owl', joinedAt: 150, deviceHint: 'iOS' },
+    { id: 'phone-1', name: 'Sage Owl', joinedAt: 300, deviceHint: 'iOS' },
+  ];
+  const unique = deduplicatePeers(connections);
+  assert.equal(unique.length, 2);
+  assert.deepEqual(
+    unique.map((p) => p.id),
+    ['laptop-1', 'phone-1']
+  );
+});
+
+test('upsertItem retains items indefinitely without auto-pruning', () => {
+  let list: SharedItem[] = [];
+  for (let i = 0; i < 250; i += 1) {
+    list = upsertItem(list, {
+      id: `item-${i}`,
+      roomId: 'lobby',
+      kind: 'text',
+      senderId: 'laptop-1',
+      senderName: 'Cedar Fox',
+      targetPeerId: null,
+      targetPeerName: null,
+      createdAt: i,
+      text: `Note ${i}`,
+    });
+  }
+  assert.equal(list.length, 250);
 });

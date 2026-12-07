@@ -174,7 +174,7 @@ export function ShareComposer({
                 <span>Attach Files</span>
               </button>
               <span className="hidden text-xs text-[#8A867E] sm:inline">
-                Up to 25 MB per file
+                Images, videos, or any file
               </span>
             </div>
 

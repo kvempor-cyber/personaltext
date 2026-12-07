@@ -1,6 +1,6 @@
-import { Check, Copy, Download, FileText, Image as ImageIcon, Trash2, X } from 'lucide-react';
+import { Check, Copy, Download, FileText, Image as ImageIcon, Loader2, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { SharedItem } from '../shared/protocol';
+import { BLOB_DOWNLOAD_THRESHOLD_BYTES, type SharedItem } from '../shared/protocol';
 import { formatBytes, formatClockTime, parseSafeTextSegments } from '../shared/roomLogic';
 import type { KindFilter } from './TopBar';
 
@@ -69,6 +69,8 @@ export function TransferQueue({
   onDeleteItem,
 }: TransferQueueProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<{ itemId: string; message: string } | null>(null);
   const [lightboxItem, setLightboxItem] = useState<SharedItem | null>(null);
 
   useEffect(() => {
@@ -110,6 +112,68 @@ export function TransferQueue({
     const qs = new URLSearchParams({ peerId: selfId });
     if (download) qs.set('download', '1');
     return `${item.fileUrl}?${qs.toString()}`;
+  };
+
+  const handleDownload = async (item: SharedItem) => {
+    if (!item.fileUrl || downloadingId === item.id) return;
+    setDownloadError(null);
+
+    const fileName = item.fileName || 'shared-file';
+    const downloadUrl = buildFileUrl(item, true);
+
+    // Very large files stream directly to disk so we don't hold huge blobs in browser RAM
+    if ((item.fileSize ?? 0) > BLOB_DOWNLOAD_THRESHOLD_BYTES) {
+      const link = document.createElement('a');
+      link.href = downloadUrl;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      return;
+    }
+
+    setDownloadingId(item.id);
+    try {
+      const res = await fetch(downloadUrl, {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+
+      if (!res.ok) {
+        throw new Error(
+          res.status === 404
+            ? 'This file is no longer available in the room.'
+            : `Download failed (${res.status}).`
+        );
+      }
+
+      const contentType = (res.headers.get('Content-Type') || '').toLowerCase();
+      const isHtmlFile = /\.(html?|xhtml)$/i.test(fileName);
+      if (contentType.includes('text/html') && !isHtmlFile) {
+        throw new Error('Server returned a webpage instead of the file. Please retry.');
+      }
+
+      const blob = await res.blob();
+      if (blob.size === 0) {
+        throw new Error('Downloaded file was empty. Please try again.');
+      }
+
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = fileName;
+      link.rel = 'noopener noreferrer';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 15_000);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not download file.';
+      setDownloadError({ itemId: item.id, message });
+    } finally {
+      setDownloadingId((current) => (current === item.id ? null : current));
+    }
   };
 
   const isFiltered = activeFilter !== 'all';
@@ -187,6 +251,9 @@ export function TransferQueue({
               item.kind === 'text'
                 ? `Delete note "${(item.text || '').slice(0, 28)}"`
                 : `Delete ${item.fileName || 'file'}`;
+            const isDownloading = downloadingId === item.id;
+            const itemDownloadError =
+              downloadError && downloadError.itemId === item.id ? downloadError.message : null;
 
             return (
               <article
@@ -242,15 +309,25 @@ export function TransferQueue({
                     )}
 
                     {(item.kind === 'image' || item.kind === 'file') && item.fileUrl && (
-                      <a
-                        href={buildFileUrl(item, true)}
-                        download={item.fileName || 'download'}
+                      <button
+                        type="button"
+                        disabled={isDownloading}
+                        onClick={() => void handleDownload(item)}
                         aria-label={`Download ${item.fileName || 'file'}`}
-                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#625F59] whitespace-nowrap transition-colors duration-150 hover:bg-[#F0EEEA] hover:text-[#1C1B19] focus-visible:outline-2 focus-visible:outline-[#2F5D4A]"
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#625F59] whitespace-nowrap transition-colors duration-150 hover:bg-[#F0EEEA] hover:text-[#1C1B19] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-[#2F5D4A]"
                       >
-                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Download</span>
-                      </a>
+                        {isDownloading ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2F5D4A]" aria-hidden="true" />
+                            <span>Saving...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Download</span>
+                          </>
+                        )}
+                      </button>
                     )}
 
                     <button
@@ -264,6 +341,12 @@ export function TransferQueue({
                     </button>
                   </div>
                 </div>
+
+                {itemDownloadError && (
+                  <p role="alert" className="mt-2 text-xs font-medium text-[#C53929]">
+                    {itemDownloadError}
+                  </p>
+                )}
 
                 {/* Item Content */}
                 {item.kind === 'text' && item.text && (
@@ -340,14 +423,15 @@ export function TransferQueue({
                 {lightboxItem.fileName}
               </p>
               <div className="flex items-center gap-2 shrink-0">
-                <a
-                  href={buildFileUrl(lightboxItem, true)}
-                  download={lightboxItem.fileName || 'image'}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#2F5D4A] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#244A3B]"
+                <button
+                  type="button"
+                  disabled={downloadingId === lightboxItem.id}
+                  onClick={() => void handleDownload(lightboxItem)}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#2F5D4A] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#244A3B] disabled:opacity-60"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Download</span>
-                </a>
+                  <span>{downloadingId === lightboxItem.id ? 'Saving...' : 'Download'}</span>
+                </button>
                 <button
                   type="button"
                   aria-label="Close image preview"

@@ -52,9 +52,10 @@ export interface UploadTask {
   errorMessage?: string;
 }
 
-export const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
 export const MAX_TEXT_LENGTH = 50_000;
-export const MAX_ITEMS_PER_ROOM = 100;
+export const CHUNKED_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024; // 8 MB
+export const UPLOAD_CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB chunks for large files
+export const BLOB_DOWNLOAD_THRESHOLD_BYTES = 80 * 1024 * 1024; // 80 MB
 export const SAFE_INLINE_IMAGE_MIMES = new Set([
   'image/png',
   'image/jpeg',

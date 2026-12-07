@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CHUNKED_UPLOAD_THRESHOLD_BYTES,
+  UPLOAD_CHUNK_SIZE_BYTES,
   type ClientSocketMessage,
   type Peer,
   type ServerSocketMessage,
@@ -25,24 +27,28 @@ function getRoomFromLocation(): string {
   return sanitizeRoomId(params.get('room'));
 }
 
-function getOrCreatePeerIdentity(): { id: string; name: string } {
+const DEVICE_ID_KEY = 'passnote_device_id';
+const DEVICE_NAME_KEY = 'passnote_device_name';
+
+function getOrCreateDeviceIdentity(): { id: string; name: string } {
   try {
-    const existingId = sessionStorage.getItem('passnote_peer_id');
-    const existingName = sessionStorage.getItem('passnote_peer_name');
+    const existingId = localStorage.getItem(DEVICE_ID_KEY);
+    const existingName = localStorage.getItem(DEVICE_NAME_KEY);
     if (existingId && existingName) {
       return { id: existingId, name: existingName };
     }
     const id =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      existingId ||
+      (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID()
-        : `peer-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    const name = generateCozyName();
-    sessionStorage.setItem('passnote_peer_id', id);
-    sessionStorage.setItem('passnote_peer_name', name);
+        : `device-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+    const name = existingName || generateCozyName();
+    localStorage.setItem(DEVICE_ID_KEY, id);
+    localStorage.setItem(DEVICE_NAME_KEY, name);
     return { id, name };
   } catch {
     return {
-      id: `peer-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+      id: `device-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
       name: generateCozyName(),
     };
   }
@@ -60,7 +66,7 @@ function detectDeviceHint(): string {
 }
 
 export function useLiveRoom() {
-  const identity = useMemo(() => getOrCreatePeerIdentity(), []);
+  const identity = useMemo(() => getOrCreateDeviceIdentity(), []);
   const deviceHint = useMemo(() => detectDeviceHint(), []);
 
   const [roomId, setRoomId] = useState<string>(() => getRoomFromLocation());
@@ -206,16 +212,40 @@ export function useLiveRoom() {
 
     connect();
 
+    const handleWakeOrOnline = () => {
+      if (cancelled || document.visibilityState === 'hidden') return;
+      const socket = wsRef.current;
+      if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
+        attempt = 0;
+        connect();
+      } else {
+        void fetchStateFallback(roomId);
+      }
+    };
+
+    const handleStorageSync = (e: StorageEvent) => {
+      if (e.key === DEVICE_NAME_KEY && e.newValue) {
+        setSelfName(e.newValue);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleWakeOrOnline);
+    window.addEventListener('online', handleWakeOrOnline);
+    window.addEventListener('storage', handleStorageSync);
+
     return () => {
       cancelled = true;
       cleanupTimers();
+      document.removeEventListener('visibilitychange', handleWakeOrOnline);
+      window.removeEventListener('online', handleWakeOrOnline);
+      window.removeEventListener('storage', handleStorageSync);
       if (wsRef.current) {
         wsRef.current.onclose = null;
         wsRef.current.close();
         wsRef.current = null;
       }
     };
-  }, [deviceHint, identity.id, roomId]);
+  }, [deviceHint, fetchStateFallback, identity.id, roomId]);
 
   // If the selected target peer leaves the room, reset selection to Everyone
   useEffect(() => {
@@ -239,7 +269,7 @@ export function useLiveRoom() {
     if (!clean) return false;
     setSelfName(clean);
     try {
-      sessionStorage.setItem('passnote_peer_name', clean);
+      localStorage.setItem(DEVICE_NAME_KEY, clean);
     } catch {
       // ignore storage errors
     }
@@ -295,6 +325,146 @@ export function useLiveRoom() {
     [identity.id, roomId, selectedPeerId]
   );
 
+  const cancelledTasksRef = useRef<Set<string>>(new Set());
+  const chunkedUploadIdsRef = useRef<Map<string, string>>(new Map());
+
+  const uploadChunkedFile = useCallback(
+    async (
+      taskId: string,
+      file: File,
+      safeFileName: string,
+      targetPeerId: string | null
+    ) => {
+      try {
+        const initRes = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/files/init`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileName: safeFileName,
+            fileSize: file.size,
+            mimeType: file.type || 'application/octet-stream',
+            senderId: identity.id,
+            senderName: selfNameRef.current,
+            targetPeerId,
+          }),
+        });
+
+        if (!initRes.ok) {
+          const err = (await initRes.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(err?.error || 'Could not start upload.');
+        }
+
+        const { uploadId } = (await initRes.json()) as { uploadId: string };
+        chunkedUploadIdsRef.current.set(taskId, uploadId);
+
+        if (cancelledTasksRef.current.has(taskId)) {
+          await fetch(
+            `/api/rooms/${encodeURIComponent(roomId)}/files/abort/${encodeURIComponent(uploadId)}`,
+            { method: 'DELETE' }
+          ).catch(() => {});
+          return;
+        }
+
+        const totalChunks = Math.ceil(file.size / UPLOAD_CHUNK_SIZE_BYTES);
+        for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+          if (cancelledTasksRef.current.has(taskId)) {
+            await fetch(
+              `/api/rooms/${encodeURIComponent(roomId)}/files/abort/${encodeURIComponent(uploadId)}`,
+              { method: 'DELETE' }
+            ).catch(() => {});
+            return;
+          }
+
+          const start = chunkIndex * UPLOAD_CHUNK_SIZE_BYTES;
+          const end = Math.min(start + UPLOAD_CHUNK_SIZE_BYTES, file.size);
+          const chunkBlob = file.slice(start, end);
+
+          await new Promise<void>((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            activeXhrsRef.current.set(taskId, xhr);
+
+            xhr.open(
+              'PUT',
+              `/api/rooms/${encodeURIComponent(roomId)}/files/chunk/${encodeURIComponent(uploadId)}/${chunkIndex}`,
+              true
+            );
+            xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+            xhr.upload.onprogress = (event) => {
+              if (!event.lengthComputable) return;
+              const uploadedTotal = start + event.loaded;
+              const pct = Math.min(99, Math.max(2, Math.round((uploadedTotal / file.size) * 100)));
+              setUploads((prev) =>
+                prev.map((task) => (task.id === taskId ? { ...task, progress: pct } : task))
+              );
+            };
+
+            xhr.onload = () => {
+              activeXhrsRef.current.delete(taskId);
+              if (xhr.status >= 200 && xhr.status < 300) {
+                resolve();
+              } else {
+                reject(new Error('Chunk upload failed.'));
+              }
+            };
+
+            xhr.onerror = () => {
+              activeXhrsRef.current.delete(taskId);
+              reject(new Error('Connection interrupted during upload.'));
+            };
+
+            xhr.onabort = () => {
+              activeXhrsRef.current.delete(taskId);
+              reject(new Error('__ABORTED__'));
+            };
+
+            xhr.send(chunkBlob);
+          });
+        }
+
+        if (cancelledTasksRef.current.has(taskId)) return;
+
+        const completeRes = await fetch(
+          `/api/rooms/${encodeURIComponent(roomId)}/files/complete/${encodeURIComponent(uploadId)}`,
+          { method: 'POST' }
+        );
+        chunkedUploadIdsRef.current.delete(taskId);
+
+        if (!completeRes.ok) {
+          const err = (await completeRes.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(err?.error || 'Could not finalize upload.');
+        }
+
+        const parsed = (await completeRes.json()) as { item?: SharedItem };
+        if (parsed.item) {
+          setItems((prev) => upsertItem(prev, parsed.item!));
+        }
+
+        setUploads((prev) =>
+          prev.map((task) => (task.id === taskId ? { ...task, progress: 100 } : task))
+        );
+        window.setTimeout(() => {
+          setUploads((prev) => prev.filter((task) => task.id !== taskId));
+        }, 320);
+      } catch (err) {
+        chunkedUploadIdsRef.current.delete(taskId);
+        if (err instanceof Error && err.message === '__ABORTED__') {
+          setUploads((prev) => prev.filter((task) => task.id !== taskId));
+          return;
+        }
+        const message = err instanceof Error ? err.message : 'Upload failed.';
+        setUploads((prev) =>
+          prev.map((task) =>
+            task.id === taskId ? { ...task, status: 'error', errorMessage: message } : task
+          )
+        );
+      } finally {
+        cancelledTasksRef.current.delete(taskId);
+      }
+    },
+    [identity.id, roomId]
+  );
+
   const uploadSingleFile = useCallback(
     (file: File, targetPeerId: string | null) => {
       const validated = validateUploadMeta({
@@ -330,6 +500,12 @@ export function useLiveRoom() {
           status: 'uploading',
         },
       ]);
+
+      // Large files automatically stream in 4 MB chunks so there is no artificial size cap
+      if (file.size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+        void uploadChunkedFile(taskId, file, validated.fileName, targetPeerId);
+        return;
+      }
 
       const xhr = new XMLHttpRequest();
       activeXhrsRef.current.set(taskId, xhr);
@@ -403,7 +579,7 @@ export function useLiveRoom() {
 
       xhr.send(file);
     },
-    [identity.id, roomId]
+    [identity.id, roomId, uploadChunkedFile]
   );
 
   const uploadFiles = useCallback(
@@ -416,14 +592,26 @@ export function useLiveRoom() {
     [selectedPeerId, uploadSingleFile]
   );
 
-  const cancelOrDismissUpload = useCallback((taskId: string) => {
-    const xhr = activeXhrsRef.current.get(taskId);
-    if (xhr) {
-      xhr.abort();
-      activeXhrsRef.current.delete(taskId);
-    }
-    setUploads((prev) => prev.filter((task) => task.id !== taskId));
-  }, []);
+  const cancelOrDismissUpload = useCallback(
+    (taskId: string) => {
+      cancelledTasksRef.current.add(taskId);
+      const xhr = activeXhrsRef.current.get(taskId);
+      if (xhr) {
+        xhr.abort();
+        activeXhrsRef.current.delete(taskId);
+      }
+      const uploadId = chunkedUploadIdsRef.current.get(taskId);
+      if (uploadId) {
+        chunkedUploadIdsRef.current.delete(taskId);
+        void fetch(
+          `/api/rooms/${encodeURIComponent(roomId)}/files/abort/${encodeURIComponent(uploadId)}`,
+          { method: 'DELETE' }
+        ).catch(() => {});
+      }
+      setUploads((prev) => prev.filter((task) => task.id !== taskId));
+    },
+    [roomId]
+  );
 
   const deleteItem = useCallback(
     async (itemId: string) => {
