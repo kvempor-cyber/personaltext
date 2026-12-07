@@ -1,0 +1,6 @@
+{
+  "name": "Passnote",
+  "description": "Instant live text, image, and file sharing between connected peers with no accounts required.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
